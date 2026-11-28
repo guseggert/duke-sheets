@@ -595,6 +595,16 @@ fn test_write_conditional_format() {
         !cfs.is_empty(),
         "Should have at least one conditional format rule"
     );
+    let format = cfs[0]
+        .format
+        .as_ref()
+        .expect("Conditional format rule should keep its DXF style");
+    match &format.fill {
+        FillStyle::Solid { color } => {
+            assert_eq!(color.to_rgb(), Some((0, 255, 0)));
+        }
+        other => panic!("Expected Solid DXF fill, got {other:?}"),
+    }
 }
 
 // Data validation
