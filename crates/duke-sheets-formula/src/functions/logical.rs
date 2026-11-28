@@ -20,6 +20,7 @@ pub fn fn_if(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResult<F
     let condition_bool = match condition {
         FormulaValue::Boolean(b) => *b,
         FormulaValue::Number(n) => *n != 0.0,
+        FormulaValue::Empty => false,
         FormulaValue::Error(e) => return Ok(FormulaValue::Error(*e)),
         _ => return Ok(FormulaValue::Error(CellError::Value)),
     };
@@ -114,6 +115,7 @@ pub fn fn_not(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResult<
     match arg {
         FormulaValue::Boolean(b) => Ok(FormulaValue::Boolean(!b)),
         FormulaValue::Number(n) => Ok(FormulaValue::Boolean(*n == 0.0)),
+        FormulaValue::Empty => Ok(FormulaValue::Boolean(true)),
         FormulaValue::Error(e) => Ok(FormulaValue::Error(*e)),
         _ => Ok(FormulaValue::Error(CellError::Value)),
     }
@@ -196,6 +198,25 @@ pub fn fn_xor(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResult<
     Ok(FormulaValue::Boolean(true_count % 2 == 1))
 }
 
+pub(crate) fn eval_ifs_condition(condition: &FormulaValue) -> Result<bool, CellError> {
+    match condition {
+        FormulaValue::Error(e) => Err(*e),
+        FormulaValue::Boolean(b) => Ok(*b),
+        FormulaValue::Number(n) => Ok(*n != 0.0),
+        FormulaValue::String(s) => {
+            if s.eq_ignore_ascii_case("TRUE") {
+                Ok(true)
+            } else if s.eq_ignore_ascii_case("FALSE") {
+                Ok(false)
+            } else {
+                Err(CellError::Value)
+            }
+        }
+        FormulaValue::Empty => Ok(false),
+        _ => Err(CellError::Value),
+    }
+}
+
 /// IFS(condition1, value1, [condition2, value2], ...) - Checks conditions and returns corresponding value
 /// Reference: LibreOffice ScInterpreter::ScIfs_MS, Microsoft IFS function
 ///
@@ -218,27 +239,9 @@ pub fn fn_ifs(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResult<
         let condition = &args[i];
         let value = &args[i + 1];
 
-        // Check for error in condition
-        if let FormulaValue::Error(e) = condition {
-            return Ok(FormulaValue::Error(*e));
-        }
-
-        // Evaluate condition as boolean
-        let condition_bool = match condition {
-            FormulaValue::Boolean(b) => *b,
-            FormulaValue::Number(n) => *n != 0.0,
-            FormulaValue::String(s) => {
-                let upper = s.to_uppercase();
-                if upper == "TRUE" {
-                    true
-                } else if upper == "FALSE" {
-                    false
-                } else {
-                    return Ok(FormulaValue::Error(CellError::Value));
-                }
-            }
-            FormulaValue::Empty => false,
-            _ => return Ok(FormulaValue::Error(CellError::Value)),
+        let condition_bool = match eval_ifs_condition(condition) {
+            Ok(b) => b,
+            Err(e) => return Ok(FormulaValue::Error(e)),
         };
 
         if condition_bool {
@@ -297,7 +300,7 @@ pub fn fn_switch(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResu
         }
 
         // Compare expression with value
-        if values_match(expression, value) {
+        if switch_values_match(expression, value) {
             return Ok(result.clone());
         }
     }
@@ -313,7 +316,7 @@ pub fn fn_switch(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResu
 }
 
 /// Helper function to compare two values for SWITCH
-fn values_match(a: &FormulaValue, b: &FormulaValue) -> bool {
+pub(crate) fn switch_values_match(a: &FormulaValue, b: &FormulaValue) -> bool {
     match (a, b) {
         (FormulaValue::Number(x), FormulaValue::Number(y)) => (x - y).abs() < 1e-10,
         (FormulaValue::Boolean(x), FormulaValue::Boolean(y)) => x == y,

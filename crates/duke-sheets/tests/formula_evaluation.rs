@@ -55,16 +55,21 @@ fn test_if_lazy_branches_in_workbook() {
         // The blank template row must not evaluate arithmetic on text.
         ("=IF(A1=\"\",\"\",A1*2)", CellValue::string("")),
         ("=IF(A2=\"\",\"\",A2*2)", CellValue::Number(42.0)),
+        ("=IF(A3,7,8)", CellValue::Number(8.0)),
+        ("=IF(A3,7)", CellValue::Boolean(false)),
+        ("=NOT(A3)", CellValue::Boolean(true)),
         ("=IF(FALSE,\"invalid\"*2,7)", CellValue::Number(7.0)),
         ("=IF(TRUE,7,\"invalid\"*2)", CellValue::Number(7.0)),
         ("=IF(TRUE,1/0,7)", CellValue::Error(CellError::Div0)),
         ("=IF(FALSE,7,1/0)", CellValue::Error(CellError::Div0)),
         ("=IF(1/0,7,8)", CellValue::Error(CellError::Div0)),
         ("=IF(FALSE,\"invalid\"*2)", CellValue::Boolean(false)),
+        ("=IFERROR(A1*2,0)", CellValue::Number(0.0)),
+        ("=ISERROR(A1*2)", CellValue::Boolean(true)),
     ];
     {
         let sheet = wb.worksheet_mut(0).unwrap();
-        // A formula returning an empty string is typical in template rows.
+        // A formula returning an empty string is typical in template rows; A3 stays empty.
         sheet.set_cell_formula("A1", "=\"\"").unwrap();
         sheet.set_cell_value("A2", 21.0).unwrap();
         for (row, (formula, _)) in cases.iter().enumerate() {
@@ -74,7 +79,8 @@ fn test_if_lazy_branches_in_workbook() {
         }
     }
 
-    wb.calculate().unwrap();
+    let stats = wb.calculate().unwrap();
+    assert_eq!(stats.errors, 0);
 
     let sheet = wb.worksheet(0).unwrap();
     for (row, (formula, expected)) in cases.iter().enumerate() {
@@ -93,28 +99,175 @@ fn test_if_preserves_validation_and_error_handling() {
         ));
     }
     for formula in [
-        "=IF(TRUE,\"invalid\"*2,7)",
-        "=IF(FALSE,7,\"invalid\"*2)",
-        "=IF(\"invalid\"*2,7,8)",
-        "=AND(FALSE,\"invalid\"*2)",
-        "=OR(TRUE,\"invalid\"*2)",
+        "=IF(TRUE,UNKNOWN_FUNC(),7)",
+        "=IF(FALSE,7,UNKNOWN_FUNC())",
+        "=IF(UNKNOWN_FUNC(),7,8)",
+        "=AND(FALSE,UNKNOWN_FUNC())",
+        "=OR(TRUE,UNKNOWN_FUNC())",
     ] {
         assert!(
-            evaluate(&parse_formula(formula).unwrap(), &ctx).is_err(),
+            matches!(
+                evaluate(&parse_formula(formula).unwrap(), &ctx),
+                Err(duke_sheets_formula::FormulaError::UnknownFunction(_))
+            ),
             "{formula}"
         );
     }
     for (formula, expected) in [
+        ("=IF(TRUE,7,UNKNOWN_FUNC())", FormulaValue::Number(7.0)),
+        ("=IF(FALSE,UNKNOWN_FUNC(),8)", FormulaValue::Number(8.0)),
+        ("=IF(FALSE,UNKNOWN_FUNC())", FormulaValue::Boolean(false)),
+        (
+            "=IF(1/0,UNKNOWN_FUNC(),UNKNOWN_FUNC())",
+            FormulaValue::Error(CellError::Div0),
+        ),
+        (
+            "=IF(TRUE,\"invalid\"*2,7)",
+            FormulaValue::Error(CellError::Value),
+        ),
+        (
+            "=IF(FALSE,7,\"invalid\"*2)",
+            FormulaValue::Error(CellError::Value),
+        ),
+        (
+            "=IF(\"invalid\"*2,7,8)",
+            FormulaValue::Error(CellError::Value),
+        ),
+        (
+            "=AND(FALSE,\"invalid\"*2)",
+            FormulaValue::Error(CellError::Value),
+        ),
+        (
+            "=OR(TRUE,\"invalid\"*2)",
+            FormulaValue::Error(CellError::Value),
+        ),
         ("=IF(2,7,\"invalid\"*2)", FormulaValue::Number(7.0)),
         ("=IF(0,\"invalid\"*2,8)", FormulaValue::Number(8.0)),
         ("=IF(\"TRUE\",7,8)", FormulaValue::Error(CellError::Value)),
-        ("=IF(A1,7,8)", FormulaValue::Error(CellError::Value)),
+        ("=IF(A1,7,8)", FormulaValue::Number(8.0)),
+        ("=NOT(A1)", FormulaValue::Boolean(true)),
         ("=AND(FALSE,1/0)", FormulaValue::Error(CellError::Div0)),
         ("=OR(TRUE,1/0)", FormulaValue::Error(CellError::Div0)),
     ] {
         assert_eq!(
             evaluate(&parse_formula(formula).unwrap(), &ctx).unwrap(),
             expected,
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn test_scalar_arithmetic_returns_value_error() {
+    let ctx = EvaluationContext::simple();
+    for (formula, expected) in [
+        ("=\"invalid\"+1", FormulaValue::Error(CellError::Value)),
+        ("=1-\"invalid\"", FormulaValue::Error(CellError::Value)),
+        ("=\"invalid\"*2", FormulaValue::Error(CellError::Value)),
+        ("=\"invalid\"/2", FormulaValue::Error(CellError::Value)),
+        ("=\"invalid\"^2", FormulaValue::Error(CellError::Value)),
+        ("=-\"invalid\"", FormulaValue::Error(CellError::Value)),
+        ("=\"invalid\"%", FormulaValue::Error(CellError::Value)),
+        ("=IFERROR(\"invalid\"*2,99)", FormulaValue::Number(99.0)),
+        ("=ISERROR(\"invalid\"*2)", FormulaValue::Boolean(true)),
+        ("=ISERR(\"invalid\"*2)", FormulaValue::Boolean(true)),
+        ("=ERROR.TYPE(\"invalid\"*2)", FormulaValue::Number(3.0)),
+    ] {
+        assert_eq!(
+            evaluate(&parse_formula(formula).unwrap(), &ctx).unwrap(),
+            expected,
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn test_lazy_branch_evaluation_for_conditionals() {
+    let ctx = EvaluationContext::simple();
+    for (formula, expected) in [
+        // IFERROR skips fallback when primary succeeds
+        ("=IFERROR(42,UNKNOWN_FUNC())", FormulaValue::Number(42.0)),
+        ("=IFERROR(1/0,7)", FormulaValue::Number(7.0)),
+        // IFNA skips fallback unless primary is #N/A
+        ("=IFNA(42,UNKNOWN_FUNC())", FormulaValue::Number(42.0)),
+        (
+            "=IFNA(1/0,UNKNOWN_FUNC())",
+            FormulaValue::Error(CellError::Div0),
+        ),
+        (
+            "=IFNA(\"invalid\"*2,UNKNOWN_FUNC())",
+            FormulaValue::Error(CellError::Value),
+        ),
+        ("=IFNA(NA(),7)", FormulaValue::Number(7.0)),
+        // IFS skips unmatched values and all conditions/values after the first TRUE
+        (
+            "=IFS(TRUE,1,UNKNOWN_FUNC(),UNKNOWN_FUNC())",
+            FormulaValue::Number(1.0),
+        ),
+        (
+            "=IFS(FALSE,UNKNOWN_FUNC(),TRUE,2,TRUE,UNKNOWN_FUNC())",
+            FormulaValue::Number(2.0),
+        ),
+        ("=IFS(A1,UNKNOWN_FUNC(),TRUE,3)", FormulaValue::Number(3.0)),
+        (
+            "=IFS(UNKNOWN_FUNC(),1,FALSE)",
+            FormulaValue::Error(CellError::Value),
+        ),
+        // SWITCH skips non-matching results, later cases, and unused default
+        (
+            "=SWITCH(1,1,\"one\",UNKNOWN_FUNC(),UNKNOWN_FUNC(),UNKNOWN_FUNC())",
+            FormulaValue::String("one".into()),
+        ),
+        (
+            "=SWITCH(2,1,UNKNOWN_FUNC(),2,\"two\",UNKNOWN_FUNC())",
+            FormulaValue::String("two".into()),
+        ),
+        (
+            "=SWITCH(99,1,UNKNOWN_FUNC(),\"default\")",
+            FormulaValue::String("default".into()),
+        ),
+        (
+            "=SWITCH(1/0,UNKNOWN_FUNC(),UNKNOWN_FUNC())",
+            FormulaValue::Error(CellError::Div0),
+        ),
+        // CHOOSE evaluates only the selected choice
+        (
+            "=CHOOSE(1,\"a\",UNKNOWN_FUNC())",
+            FormulaValue::String("a".into()),
+        ),
+        (
+            "=CHOOSE(2,UNKNOWN_FUNC(),\"b\",UNKNOWN_FUNC())",
+            FormulaValue::String("b".into()),
+        ),
+        (
+            "=CHOOSE(0,UNKNOWN_FUNC(),UNKNOWN_FUNC())",
+            FormulaValue::Error(CellError::Value),
+        ),
+        (
+            "=CHOOSE(1/0,UNKNOWN_FUNC())",
+            FormulaValue::Error(CellError::Div0),
+        ),
+    ] {
+        assert_eq!(
+            evaluate(&parse_formula(formula).unwrap(), &ctx).unwrap(),
+            expected,
+            "{formula}"
+        );
+    }
+
+    for formula in [
+        "=IFERROR(1/0,UNKNOWN_FUNC())",
+        "=IFNA(NA(),UNKNOWN_FUNC())",
+        "=IFS(TRUE,UNKNOWN_FUNC())",
+        "=SWITCH(1,1,UNKNOWN_FUNC())",
+        "=SWITCH(99,1,\"one\",UNKNOWN_FUNC())",
+        "=CHOOSE(2,\"a\",UNKNOWN_FUNC())",
+    ] {
+        assert!(
+            matches!(
+                evaluate(&parse_formula(formula).unwrap(), &ctx),
+                Err(duke_sheets_formula::FormulaError::UnknownFunction(_))
+            ),
             "{formula}"
         );
     }

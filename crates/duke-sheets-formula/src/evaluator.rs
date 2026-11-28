@@ -6,6 +6,7 @@ use crate::ast::{
     BinaryOperator, FormulaExpr, StructuredRefSpecifier, StructuredReference, UnaryOperator,
 };
 use crate::error::{FormulaError, FormulaResult};
+use crate::functions::logical::{eval_ifs_condition, switch_values_match};
 use crate::functions::lookup::{
     compare_lookup_values, index_resolve_coords, to_i64_trunc, values_equal, wildcard_match,
 };
@@ -894,39 +895,27 @@ fn apply_scalar_binary_op(
     match op {
         // Arithmetic operators
         BinaryOperator::Add => {
-            let l = left_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
-            let r = right_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
+            let (Some(l), Some(r)) = (left_val.as_number(), right_val.as_number()) else {
+                return Ok(FormulaValue::Error(CellError::Value));
+            };
             Ok(FormulaValue::Number(l + r))
         }
         BinaryOperator::Subtract => {
-            let l = left_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
-            let r = right_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
+            let (Some(l), Some(r)) = (left_val.as_number(), right_val.as_number()) else {
+                return Ok(FormulaValue::Error(CellError::Value));
+            };
             Ok(FormulaValue::Number(l - r))
         }
         BinaryOperator::Multiply => {
-            let l = left_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
-            let r = right_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
+            let (Some(l), Some(r)) = (left_val.as_number(), right_val.as_number()) else {
+                return Ok(FormulaValue::Error(CellError::Value));
+            };
             Ok(FormulaValue::Number(l * r))
         }
         BinaryOperator::Divide => {
-            let l = left_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
-            let r = right_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
+            let (Some(l), Some(r)) = (left_val.as_number(), right_val.as_number()) else {
+                return Ok(FormulaValue::Error(CellError::Value));
+            };
             if r == 0.0 {
                 Ok(FormulaValue::Error(CellError::Div0))
             } else {
@@ -934,12 +923,9 @@ fn apply_scalar_binary_op(
             }
         }
         BinaryOperator::Power => {
-            let l = left_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
-            let r = right_val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
+            let (Some(l), Some(r)) = (left_val.as_number(), right_val.as_number()) else {
+                return Ok(FormulaValue::Error(CellError::Value));
+            };
             if l == 0.0 && r == 0.0 {
                 return Ok(FormulaValue::Error(CellError::Num));
             }
@@ -1109,10 +1095,7 @@ fn evaluate_unary_op(
                     source: None,
                 });
             }
-            let n = val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
-            Ok(FormulaValue::Number(-n))
+            Ok(negate_scalar_value(&val))
         }
         UnaryOperator::Plus => {
             // Unary plus: Excel coerces text/bool to number but otherwise
@@ -1129,12 +1112,10 @@ fn evaluate_unary_op(
             // Parentheses are a grouping no-op at evaluation time.
             Ok(val)
         }
-        UnaryOperator::Percent => {
-            let n = val
-                .as_number()
-                .ok_or_else(|| FormulaError::Evaluation("Expected number".into()))?;
-            Ok(FormulaValue::Number(n / 100.0))
-        }
+        UnaryOperator::Percent => match val.as_number() {
+            Some(n) => Ok(FormulaValue::Number(n / 100.0)),
+            None => Ok(FormulaValue::Error(CellError::Value)),
+        },
         UnaryOperator::ImplicitIntersection => {
             // @ operator: reduce a multi-value result to a single value.
             // If the value is an array, pick the element on the same row/column
@@ -2206,9 +2187,15 @@ fn evaluate_function(
         }
     }
 
-    // IF needs unevaluated branches so the unused branch can be skipped.
-    if lookup_name == "IF" {
-        return evaluate_if(args, ctx);
+    // Short-circuiting functions must evaluate only the selected branch.
+    match lookup_name {
+        "IF" => return evaluate_if(args, ctx),
+        "IFERROR" => return evaluate_iferror(args, ctx),
+        "IFNA" => return evaluate_ifna(args, ctx),
+        "IFS" => return evaluate_ifs(args, ctx),
+        "SWITCH" => return evaluate_switch(args, ctx),
+        "CHOOSE" => return evaluate_choose(args, ctx),
+        _ => {}
     }
 
     // Special case: AREAS needs the raw AST to count union branches.
@@ -2331,10 +2318,10 @@ fn evaluate_function(
 fn evaluate_if(args: &[FormulaExpr], ctx: &EvaluationContext) -> FormulaResult<FormulaValue> {
     let condition = evaluate(&args[0], ctx)?;
 
-    // Preserve the condition handling in logical::fn_if.
     let condition_bool = match condition {
         FormulaValue::Boolean(b) => b,
         FormulaValue::Number(n) => n != 0.0,
+        FormulaValue::Empty => false,
         FormulaValue::Error(e) => return Ok(FormulaValue::Error(e)),
         _ => return Ok(FormulaValue::Error(CellError::Value)),
     };
@@ -2346,6 +2333,91 @@ fn evaluate_if(args: &[FormulaExpr], ctx: &EvaluationContext) -> FormulaResult<F
     } else {
         Ok(FormulaValue::Boolean(false))
     }
+}
+
+fn evaluate_iferror(args: &[FormulaExpr], ctx: &EvaluationContext) -> FormulaResult<FormulaValue> {
+    match evaluate(&args[0], ctx)? {
+        FormulaValue::Error(_) => evaluate(&args[1], ctx),
+        value => Ok(value),
+    }
+}
+
+fn evaluate_ifna(args: &[FormulaExpr], ctx: &EvaluationContext) -> FormulaResult<FormulaValue> {
+    match evaluate(&args[0], ctx)? {
+        FormulaValue::Error(CellError::Na) => evaluate(&args[1], ctx),
+        value => Ok(value),
+    }
+}
+
+fn evaluate_ifs(args: &[FormulaExpr], ctx: &EvaluationContext) -> FormulaResult<FormulaValue> {
+    if args.len() < 2 || args.len() % 2 != 0 {
+        return Ok(FormulaValue::Error(CellError::Value));
+    }
+
+    for pair in args.chunks_exact(2) {
+        let condition = evaluate(&pair[0], ctx)?;
+        match eval_ifs_condition(&condition) {
+            Ok(true) => return evaluate(&pair[1], ctx),
+            Ok(false) => {}
+            Err(e) => return Ok(FormulaValue::Error(e)),
+        }
+    }
+
+    Ok(FormulaValue::Error(CellError::Na))
+}
+
+fn evaluate_switch(args: &[FormulaExpr], ctx: &EvaluationContext) -> FormulaResult<FormulaValue> {
+    if args.len() < 3 {
+        return Ok(FormulaValue::Error(CellError::Value));
+    }
+
+    let expression = evaluate(&args[0], ctx)?;
+    if let FormulaValue::Error(e) = expression {
+        return Ok(FormulaValue::Error(e));
+    }
+
+    let remaining = args.len() - 1;
+    let has_default = remaining % 2 == 1;
+    let num_pairs = remaining / 2;
+
+    for pair_idx in 0..num_pairs {
+        let value_idx = 1 + pair_idx * 2;
+        let value = evaluate(&args[value_idx], ctx)?;
+        if let FormulaValue::Error(e) = value {
+            return Ok(FormulaValue::Error(e));
+        }
+        if switch_values_match(&expression, &value) {
+            return evaluate(&args[value_idx + 1], ctx);
+        }
+    }
+
+    if has_default {
+        evaluate(args.last().unwrap(), ctx)
+    } else {
+        Ok(FormulaValue::Error(CellError::Na))
+    }
+}
+
+fn evaluate_choose(args: &[FormulaExpr], ctx: &EvaluationContext) -> FormulaResult<FormulaValue> {
+    if args.len() < 2 {
+        return Ok(FormulaValue::Error(CellError::Value));
+    }
+
+    let index_arg = evaluate(&args[0], ctx)?;
+    if let FormulaValue::Error(e) = index_arg {
+        return Ok(FormulaValue::Error(e));
+    }
+
+    let Some(index) = to_i64_trunc(&index_arg) else {
+        return Ok(FormulaValue::Error(CellError::Value));
+    };
+
+    let num_values = args.len() - 1;
+    if index < 1 || index as usize > num_values {
+        return Ok(FormulaValue::Error(CellError::Value));
+    }
+
+    evaluate(&args[index as usize], ctx)
 }
 
 /// FORMULATEXT requires special handling: it needs the raw cell reference
