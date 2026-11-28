@@ -27,14 +27,19 @@ SHARE_DIR="/tmp/duke-sheets-excel"
 # Find the repo root (where this script lives is tools/vm/)
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$SCRIPT_DIR/../.." && pwd)"
+COMMON_REPO_DIR=""
+if GIT_COMMON_DIR="$(git -C "$REPO_DIR" rev-parse --git-common-dir 2>/dev/null)"; then
+    COMMON_REPO_DIR="$(cd "$REPO_DIR" && cd "$GIT_COMMON_DIR/.." && pwd)"
+fi
 
-# Search order: .qemu/ in repo, ~/.duke-sheets/qemu/, PATH, /tmp build
+# Search order: .qemu/ in repo (or primary checkout for worktrees), ~/.duke-sheets/qemu/, PATH
 QEMU=""
 for candidate in \
     "$REPO_DIR/.qemu/qemu-system-x86_64" \
+    "${COMMON_REPO_DIR:+$COMMON_REPO_DIR/.qemu/qemu-system-x86_64}" \
     "$DUKE_DIR/qemu/qemu-system-x86_64" \
 ; do
-    if [ -x "$candidate" ]; then
+    if [ -n "$candidate" ] && [ -x "$candidate" ]; then
         QEMU="$candidate"
         break
     fi
