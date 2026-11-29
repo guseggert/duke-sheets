@@ -1,3 +1,4 @@
+pub(crate) mod color;
 pub(crate) mod compiler;
 pub mod parser;
 pub mod ptg;

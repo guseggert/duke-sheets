@@ -4,6 +4,7 @@ use std::io::{Seek, Write};
 use zip::write::SimpleFileOptions;
 use zip::ZipWriter;
 
+use crate::biff12::color::encode_brt_color;
 use crate::biff12::compiler::{self, CompileContext};
 use crate::biff12::{encode_nullable_wide_str, encode_wide_str, records, RecordWriter};
 use crate::error::XlsbResult;
@@ -187,7 +188,7 @@ fn build_ws_prop(ws: &Worksheet) -> Vec<u8> {
     payload[2] = 0x02;
 
     let color_bytes = match ws.tab_color() {
-        Some(color) => encode_brt_color_ws(&color),
+        Some(color) => encode_brt_color(&color),
         None => [0x00, 0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00],
     };
     payload[3..11].copy_from_slice(&color_bytes);
@@ -195,42 +196,6 @@ fn build_ws_prop(ws: &Worksheet) -> Vec<u8> {
     payload[11..15].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
     payload[15..19].copy_from_slice(&0xFFFFFFFFu32.to_le_bytes());
     payload
-}
-
-/// Encode a Color as an 8-byte BrtColor for use in BrtWsProp.
-///
-/// Layout: xColorType(u8) + index(u8) + tint(i16) + R(u8) + G(u8) + B(u8) + A(u8)
-fn encode_brt_color_ws(color: &duke_sheets_core::style::Color) -> [u8; 8] {
-    use duke_sheets_core::style::Color;
-    let mut buf = [0u8; 8];
-    match color {
-        Color::Auto => buf[0] = 0,
-        Color::Indexed(idx) => {
-            buf[0] = 1;
-            buf[1] = *idx;
-        }
-        Color::Rgb { r, g, b } => {
-            buf[0] = 2;
-            buf[4] = *r;
-            buf[5] = *g;
-            buf[6] = *b;
-            buf[7] = 0xFF;
-        }
-        Color::Argb { a, r, g, b } => {
-            buf[0] = 2;
-            buf[4] = *r;
-            buf[5] = *g;
-            buf[6] = *b;
-            buf[7] = *a;
-        }
-        Color::Theme { index, tint } => {
-            buf[0] = 3;
-            buf[1] = *index;
-            let tint_i16 = (tint.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            buf[2..4].copy_from_slice(&tint_i16.to_le_bytes());
-        }
-    }
-    buf
 }
 
 /// Emit BrtWsFmtInfo per [MS-XLSB] §2.4.873:
@@ -1725,42 +1690,6 @@ fn cfvo_value_to_f64(value: &Option<String>) -> f64 {
         .unwrap_or(0.0)
 }
 
-fn encode_cf_color(color: &Color) -> [u8; 8] {
-    let mut buf = [0u8; 8];
-    match color {
-        Color::Rgb { r, g, b } => {
-            buf[0] = 5;
-            buf[1] = 0xFF;
-            buf[4] = *r;
-            buf[5] = *g;
-            buf[6] = *b;
-            buf[7] = 0xFF;
-        }
-        Color::Argb { a, r, g, b } => {
-            buf[0] = 5;
-            buf[1] = 0xFF;
-            buf[4] = *r;
-            buf[5] = *g;
-            buf[6] = *b;
-            buf[7] = *a;
-        }
-        Color::Theme { index, tint } => {
-            buf[0] = 3 << 1;
-            buf[1] = *index;
-            let tint_i16 = (tint.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            buf[2..4].copy_from_slice(&tint_i16.to_le_bytes());
-        }
-        Color::Indexed(idx) => {
-            buf[0] = 1 << 1;
-            buf[1] = *idx;
-        }
-        Color::Auto => {
-            buf[0] = 0;
-        }
-    }
-    buf
-}
-
 fn write_cfvo_record<W: Write>(
     rw: &mut RecordWriter<W>,
     vt: CfValueType,
@@ -1780,7 +1709,7 @@ fn write_cfvo_record<W: Write>(
 }
 
 fn write_cf_color_record<W: Write>(rw: &mut RecordWriter<W>, color: &Color) -> std::io::Result<()> {
-    rw.write_record(records::BRT_CF_COLOR, &encode_cf_color(color))
+    rw.write_record(records::BRT_CF_COLOR, &encode_brt_color(color))
 }
 
 fn icon_set_to_u32(style: IconSetStyle) -> u32 {

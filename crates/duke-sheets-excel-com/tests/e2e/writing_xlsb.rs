@@ -2575,3 +2575,215 @@ fn excel_opens_a_model_built_waterfall_chart_ex_xlsb() {
         "subtotal bars must survive Excel's re-save"
     );
 }
+
+// features: Font: color (RGB); Fill: solid color; Border: color; Tab color
+#[test]
+fn excel_preserves_xlsb_cell_and_tab_colors_we_emit() {
+    use crate::common::{push_file_to_vm, temp_fixture};
+    use duke_sheets_core::style::{BorderEdge, BorderLineStyle, Color, FillStyle, Style};
+    use duke_sheets_xlsb::XlsbWriter;
+    use duke_sheets_xlsx::XlsxReader;
+    use std::io::{Cursor, Read};
+
+    let mut wb = Workbook::new();
+    {
+        let ws = wb.worksheet_mut(0).unwrap();
+        ws.set_tab_color(Some(Color::rgb(0xFF, 0x88, 0x00)));
+
+        ws.set_cell_value("A1", "Red font").unwrap();
+        ws.set_cell_style("A1", &Style::new().font_color(Color::rgb(0xFF, 0x12, 0x34)))
+            .unwrap();
+
+        ws.set_cell_value("A2", "Green fill").unwrap();
+        ws.set_cell_style("A2", &Style::new().fill_color(Color::rgb(0x11, 0xAA, 0x22)))
+            .unwrap();
+
+        ws.set_cell_value("A3", "Blue border").unwrap();
+        let mut border_style = Style::new();
+        border_style.border.left = Some(BorderEdge::new(
+            BorderLineStyle::Hair,
+            Color::rgb(0x22, 0x33, 0xFF),
+        ));
+        ws.set_cell_style("A3", &border_style).unwrap();
+
+        ws.set_cell_value("A4", "Theme font").unwrap();
+        ws.set_cell_style(
+            "A4",
+            &Style::new().font_color(Color::Theme {
+                index: 4,
+                tint: 0.4,
+            }),
+        )
+        .unwrap();
+
+        ws.set_cell_value("A5", "Indexed fill").unwrap();
+        ws.set_cell_style("A5", &Style::new().fill_color(Color::Indexed(10)))
+            .unwrap();
+    }
+
+    let input = temp_fixture_xlsb();
+    let output_xlsx = temp_fixture();
+
+    let mut buf = Vec::new();
+    XlsbWriter::write(&wb, Cursor::new(&mut buf)).expect("XlsbWriter::write");
+    std::fs::write(&input.host_path, &buf).expect("write xlsb fixture");
+
+    ensure_vm_temp_dir();
+    push_file_to_vm(&input);
+
+    {
+        let bridge = excel_bridge();
+        let excel = bridge.lock().unwrap();
+        let opened = excel
+            .open_workbook(&input.vm_path)
+            .expect("Excel should open our XLSB");
+        let wb_name = opened.name().expect("get workbook name");
+        assert!(
+            !wb_name.contains("Repaired"),
+            "Excel repaired our XLSB! Name: {wb_name}"
+        );
+        assert!(
+            !opened.is_read_only().expect("ReadOnly"),
+            "Excel opened our XLSB as ReadOnly"
+        );
+        // Save as XLSX so verification is independent of XlsbReader.
+        opened
+            .save_as(&output_xlsx.vm_path, 51)
+            .expect("Excel SaveAs xlsx");
+        opened.close().expect("close workbook");
+    }
+
+    pull_file_from_vm(&output_xlsx);
+    let xlsx_bytes = std::fs::read(&output_xlsx.host_path).expect("read xlsx");
+    let mut zip = zip::ZipArchive::new(Cursor::new(&xlsx_bytes)).expect("open xlsx zip");
+    let mut styles_xml = String::new();
+    zip.by_name("xl/styles.xml")
+        .unwrap()
+        .read_to_string(&mut styles_xml)
+        .unwrap();
+    let mut sheet_xml = String::new();
+    zip.by_name("xl/worksheets/sheet1.xml")
+        .unwrap()
+        .read_to_string(&mut sheet_xml)
+        .unwrap();
+
+    assert!(
+        styles_xml.contains("FFFF1234"),
+        "expected RGB font color in Excel's styles.xml: {styles_xml}"
+    );
+    assert!(
+        styles_xml.contains("FF11AA22"),
+        "expected RGB fill color in Excel's styles.xml: {styles_xml}"
+    );
+    assert!(
+        styles_xml.contains("FF2233FF"),
+        "expected RGB border color in Excel's styles.xml: {styles_xml}"
+    );
+    assert!(
+        sheet_xml.contains("<tabColor rgb=\"FFFF8800\""),
+        "expected RGB tabColor element in Excel's sheet1.xml: {sheet_xml}"
+    );
+
+    let parsed = XlsxReader::read_file(&output_xlsx.host_path).expect("XlsxReader");
+    let ws = parsed.worksheet(0).unwrap();
+    assert_eq!(
+        ws.cell_style_at(0, 0).unwrap().font.color.to_rgb(),
+        Some((0xFF, 0x12, 0x34))
+    );
+    match &ws.cell_style_at(1, 0).unwrap().fill {
+        FillStyle::Solid { color } => assert_eq!(color.to_rgb(), Some((0x11, 0xAA, 0x22))),
+        other => panic!("expected solid fill, got {other:?}"),
+    }
+    let left = ws
+        .cell_style_at(2, 0)
+        .unwrap()
+        .border
+        .left
+        .as_ref()
+        .expect("left border");
+    assert_eq!(left.style, BorderLineStyle::Hair);
+    assert_eq!(left.color.to_rgb(), Some((0x22, 0x33, 0xFF)));
+    match ws.cell_style_at(3, 0).unwrap().font.color {
+        Color::Theme { index, tint } => {
+            assert_eq!(index, 4);
+            assert!((tint - 0.4).abs() < 0.01, "expected tint ~0.4, got {tint}");
+        }
+        other => panic!("expected Theme color, got {other:?}"),
+    }
+    assert_eq!(
+        ws.cell_style_at(4, 0).unwrap().fill,
+        FillStyle::Solid {
+            color: Color::Indexed(10)
+        }
+    );
+
+    cleanup_fixture(&input);
+    cleanup_fixture(&output_xlsx);
+}
+
+// features: Font: color (RGB); Fill: solid color; Border: color; Tab color
+#[test]
+fn xlsb_reader_reads_excel_authored_colors() {
+    use duke_sheets_core::style::{BorderEdge, BorderLineStyle, Color, FillStyle};
+    use duke_sheets_excel_com::ChainStep;
+    use duke_sheets_xlsb::XlsbReader;
+
+    let fixture = temp_fixture_xlsb();
+    ensure_vm_temp_dir();
+
+    {
+        let bridge = excel_bridge();
+        let excel = bridge.lock().unwrap();
+        let wb = excel.create_workbook().expect("create workbook");
+
+        wb.set_cell_value("A1", "Red font").unwrap();
+        wb.set_font_color("A1", 0xFF1234).unwrap();
+
+        wb.set_cell_value("A2", "Green fill").unwrap();
+        wb.set_fill_color("A2", 0x11AA22).unwrap();
+
+        wb.set_cell_value("A3", "Blue border").unwrap();
+        wb.set_border_edge("A3", 7, 1, 1, 0x2233FF).unwrap();
+
+        // Tab.Color uses Windows BGR (0x0088FF for RGB 0xFF8800).
+        excel
+            .set(
+                wb.handle(),
+                vec![
+                    ChainStep::Indexed("Worksheets".into(), serde_json::json!(1)),
+                    ChainStep::Property("Tab".into()),
+                ],
+                "Color",
+                serde_json::json!(0x0088FFu32),
+            )
+            .expect("set Tab.Color");
+
+        wb.save_as(&fixture.vm_path, 50).expect("save xlsb");
+        wb.close().expect("close workbook");
+    }
+
+    pull_file_from_vm(&fixture);
+    let parsed = XlsbReader::read_file(&fixture.host_path).expect("XlsbReader::read_file");
+    let ws = parsed.worksheet(0).unwrap();
+
+    assert_eq!(ws.tab_color(), Some(Color::rgb(0xFF, 0x88, 0x00)));
+    assert_eq!(
+        ws.cell_style_at(0, 0).unwrap().font.color,
+        Color::rgb(0xFF, 0x12, 0x34)
+    );
+    assert_eq!(
+        ws.cell_style_at(1, 0).unwrap().fill,
+        FillStyle::Solid {
+            color: Color::rgb(0x11, 0xAA, 0x22)
+        }
+    );
+    assert_eq!(
+        ws.cell_style_at(2, 0).unwrap().border.left,
+        Some(BorderEdge::new(
+            BorderLineStyle::Hair,
+            Color::rgb(0x22, 0x33, 0xFF)
+        ))
+    );
+
+    cleanup_fixture(&fixture);
+}
