@@ -12,6 +12,7 @@ use duke_sheets_core::style::{
 use duke_sheets_core::Workbook;
 
 
+use crate::biff12::color::{encode_brt_color, AUTO_FOREGROUND_INDEXED};
 use crate::biff12::{encode_wide_str, records, RecordWriter};
 use crate::error::XlsbResult;
 
@@ -362,12 +363,10 @@ fn default_fill_payload(index: usize) -> Vec<u8> {
     let mut payload = vec![0u8; 68];
     let fls: u32 = if index == 1 { 17 } else { 0 };
     payload[0..4].copy_from_slice(&fls.to_le_bytes());
-    // fgColor: theme 64 (text foreground), A=0xFF
-    payload[4] = 3;
-    payload[5] = 64;
-    payload[11] = 0xFF;
-    // bgColor: theme 65 (background), RGBA=0xFFFFFFFF
-    payload[12] = 3;
+    // fgColor: indexed 64 (automatic foreground), fValidRGB=1, A=0xFF
+    payload[4..12].copy_from_slice(&AUTO_FOREGROUND_INDEXED);
+    // bgColor: indexed 65 (automatic background), fValidRGB=1, RGBA=0xFFFFFFFF
+    payload[12] = 0x03;
     payload[13] = 65;
     payload[16] = 0xFF;
     payload[17] = 0xFF;
@@ -652,41 +651,6 @@ fn fill_fg_color(fill: &FillStyle) -> Option<Color> {
     }
 }
 
-fn encode_brt_color(color: &Color) -> [u8; 8] {
-    let mut buf = [0u8; 8];
-    match color {
-        Color::Auto => {
-            buf[0] = 1; // indexed
-            buf[1] = 64; // automatic = indexed color 64
-        }
-        Color::Indexed(idx) => {
-            buf[0] = 1;
-            buf[1] = *idx;
-        }
-        Color::Rgb { r, g, b } => {
-            buf[0] = 2;
-            buf[4] = *r;
-            buf[5] = *g;
-            buf[6] = *b;
-            buf[7] = 0xFF;
-        }
-        Color::Argb { a, r, g, b } => {
-            buf[0] = 2;
-            buf[4] = *r;
-            buf[5] = *g;
-            buf[6] = *b;
-            buf[7] = *a;
-        }
-        Color::Theme { index, tint } => {
-            buf[0] = 3;
-            buf[1] = *index;
-            let tint_i16 = (tint.clamp(-1.0, 1.0) * 32767.0).round() as i16;
-            buf[2..4].copy_from_slice(&tint_i16.to_le_bytes());
-        }
-    }
-    buf
-}
-
 fn encode_font(font: &FontStyle) -> Vec<u8> {
     let mut payload = vec![0u8; 21];
 
@@ -746,6 +710,7 @@ fn encode_fill(fill: &FillStyle) -> Vec<u8> {
             payload[0..4].copy_from_slice(&1u32.to_le_bytes());
             let color_bytes = encode_brt_color(color);
             payload[4..12].copy_from_slice(&color_bytes);
+            payload[12..20].copy_from_slice(&AUTO_FOREGROUND_INDEXED);
         }
         FillStyle::Pattern {
             pattern,
@@ -849,7 +814,7 @@ fn encode_border_edge(edge: &Option<BorderEdge>, buf: &mut [u8]) {
             buf[2..10].copy_from_slice(&color);
         }
         None => {
-            buf[2] = 1; // indexed color type
+            buf[2] = 0x01; // Auto (xColorType=0, fValidRGB=1)
         }
     }
 }

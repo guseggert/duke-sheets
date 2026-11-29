@@ -8,6 +8,7 @@ use duke_sheets_core::style::{
 };
 
 
+use crate::biff12::color::parse_brt_color;
 use crate::biff12::parser;
 use crate::biff12::records;
 use crate::biff12::RecordIter;
@@ -401,49 +402,6 @@ fn parse_font(buf: &[u8]) -> FontStyle {
     }
 
     font
-}
-
-/// Parse a BrtColor structure (8 bytes starting at `off`).
-///
-/// Layout:
-///   off+0: xColorType (u8) - 0=auto, 1=indexed, 2=rgb, 3=theme
-///   off+1: index (u8) - indexed color or theme index
-///   off+2..off+4: nTintAndShade (i16) - tint value
-///   off+4..off+8: bRed, bGreen, bBlue, bAlpha
-fn parse_brt_color(buf: &[u8], off: usize) -> Color {
-    if off + 8 > buf.len() {
-        return Color::Auto;
-    }
-    let color_type = buf[off];
-    let index = buf[off + 1];
-    let tint_raw = i16::from_le_bytes([buf[off + 2], buf[off + 3]]);
-    let r = buf[off + 4];
-    let g = buf[off + 5];
-    let b = buf[off + 6];
-    let a = buf[off + 7];
-
-    match color_type {
-        0 => Color::Auto,
-        1 => {
-            if index == 64 {
-                Color::Auto
-            } else {
-                Color::Indexed(index)
-            }
-        }
-        2 => {
-            if a == 0xFF {
-                Color::Rgb { r, g, b }
-            } else {
-                Color::Argb { a, r, g, b }
-            }
-        }
-        3 => {
-            let tint = tint_raw as f64 / 32767.0;
-            Color::Theme { index, tint }
-        }
-        _ => Color::Auto,
-    }
 }
 
 /// Parse BrtFill record.
@@ -1032,8 +990,8 @@ mod tests {
     fn read_styles_solid_fill() {
         let mut fill_payload = vec![0u8; 20];
         fill_payload[0..4].copy_from_slice(&1u32.to_le_bytes());
-        fill_payload[4] = 2;
-        fill_payload[5] = 0;
+        fill_payload[4] = 0x05;
+        fill_payload[5] = 0xFF;
         fill_payload[6..8].copy_from_slice(&0i16.to_le_bytes());
         fill_payload[8] = 255;
         fill_payload[9] = 0;

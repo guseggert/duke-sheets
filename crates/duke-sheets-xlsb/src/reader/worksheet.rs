@@ -18,6 +18,7 @@ use duke_sheets_core::{
 use super::shared_strings::SharedStringEntry;
 use duke_sheets_formula::decompile::FormulaContext;
 
+use crate::biff12::color::parse_brt_color;
 use crate::biff12::records;
 use crate::biff12::RecordIter;
 use crate::biff12::{parser, token_parser};
@@ -777,39 +778,9 @@ fn parse_ws_prop(data: &[u8], ws: &mut Worksheet) {
     if data.len() < 11 {
         return;
     }
-    let color = parse_brt_color_ws(data, 3);
+    let color = parse_brt_color(data, 3);
     if !matches!(color, duke_sheets_core::style::Color::Auto) {
         ws.set_tab_color(Some(color));
-    }
-}
-
-fn parse_brt_color_ws(buf: &[u8], off: usize) -> duke_sheets_core::style::Color {
-    use duke_sheets_core::style::Color;
-    if off + 8 > buf.len() {
-        return Color::Auto;
-    }
-    let color_type = buf[off];
-    let index = buf[off + 1];
-    let tint_raw = i16::from_le_bytes([buf[off + 2], buf[off + 3]]);
-    let r = buf[off + 4];
-    let g = buf[off + 5];
-    let b = buf[off + 6];
-    let a = buf[off + 7];
-    match color_type {
-        0 => Color::Auto,
-        1 => Color::Indexed(index),
-        2 => {
-            if a == 0xFF {
-                Color::Rgb { r, g, b }
-            } else {
-                Color::Argb { a, r, g, b }
-            }
-        }
-        3 => {
-            let tint = tint_raw as f64 / 32767.0;
-            Color::Theme { index, tint }
-        }
-        _ => Color::Auto,
     }
 }
 
@@ -1866,30 +1837,9 @@ fn read_cf_brt_color(data: &[u8], pos: &mut usize) -> Color {
     if *pos + 8 > data.len() {
         return Color::Auto;
     }
-    let color_type = data[*pos] >> 1;
-    let index = data[*pos + 1];
-    let tint_raw = i16::from_le_bytes([data[*pos + 2], data[*pos + 3]]);
-    let r = data[*pos + 4];
-    let g = data[*pos + 5];
-    let b = data[*pos + 6];
-    let a = data[*pos + 7];
+    let color = parse_brt_color(data, *pos);
     *pos += 8;
-    match color_type {
-        0 => Color::Auto,
-        1 => Color::Indexed(index),
-        2 => {
-            if a == 0xFF {
-                Color::Rgb { r, g, b }
-            } else {
-                Color::Argb { a, r, g, b }
-            }
-        }
-        3 => {
-            let tint = tint_raw as f64 / 32767.0;
-            Color::Theme { index, tint }
-        }
-        _ => Color::Auto,
-    }
+    color
 }
 
 fn parse_cf_data_bar_begin(data: &[u8]) -> Option<bool> {
