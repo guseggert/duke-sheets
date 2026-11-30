@@ -539,3 +539,29 @@ fn test_loaded_parity_cells_recalculate() {
     );
     assert_eq!(tests_sheet.get_value_at(456, 2), CellValue::Error(CellError::Num));
 }
+
+/// A formula naming another sheet without quotes, in a non-Latin script,
+/// reads that sheet (Excel writes `=數據!A1`, not `='數據'!A1`).
+#[test]
+fn test_workbook_calculate_unquoted_non_ascii_sheet_ref() {
+    let mut wb = Workbook::new();
+    let data = wb.add_worksheet_with_name("數據").unwrap();
+    {
+        let sheet = wb.worksheet_mut(data).unwrap();
+        sheet.set_cell_value("A1", 40.0).unwrap();
+        sheet.set_cell_value("A2", 2.0).unwrap();
+    }
+    {
+        let sheet = wb.worksheet_mut(0).unwrap();
+        sheet.set_cell_formula("A1", "=數據!A1+數據!A2").unwrap();
+        sheet.set_cell_formula("A2", "=SUM(數據!A1:A2)").unwrap();
+        sheet.set_cell_formula("A3", "='數據'!A1").unwrap();
+    }
+
+    wb.calculate().unwrap();
+
+    let sheet = wb.worksheet(0).unwrap();
+    assert_eq!(sheet.get_value_at(0, 0), CellValue::Number(42.0));
+    assert_eq!(sheet.get_value_at(1, 0), CellValue::Number(42.0));
+    assert_eq!(sheet.get_value_at(2, 0), CellValue::Number(40.0));
+}
