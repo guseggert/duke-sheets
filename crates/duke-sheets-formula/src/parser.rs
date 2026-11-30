@@ -309,8 +309,9 @@ impl<'a> FormulaParser<'a> {
             return self.scan_quoted_sheet_ref();
         }
 
-        // Identifier, cell reference, or boolean/error
-        if c.is_ascii_alphabetic() || c == '_' || c == '$' || c == '#' {
+        // Identifier, cell reference, or boolean/error. A sheet or defined
+        // name may start with a letter in any script (`數據!A1`).
+        if c.is_alphabetic() || c == '_' || c == '$' || c == '#' {
             return self.scan_identifier_or_ref();
         }
 
@@ -476,10 +477,10 @@ impl<'a> FormulaParser<'a> {
 
         let start = self.pos;
 
-        // Scan identifier/reference
+        // Scan identifier/reference (letters and digits in any script)
         while self
             .peek_char()
-            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$' || c == '.')
+            .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '$' || c == '.')
         {
             self.advance();
         }
@@ -1583,6 +1584,39 @@ mod tests {
         } else {
             panic!("Expected BinaryOp Add");
         }
+    }
+
+    #[test]
+    fn test_parse_unquoted_non_ascii_sheet_ref() {
+        // Excel writes a sheet name made of letters without quotes, in any
+        // script: `=數據!A1`, `=Données!B2`, `=Лист1!C3`.
+        for (formula, sheet, row, col) in [
+            ("=數據!A1", "數據", 0, 0),
+            ("=Données!B2", "Données", 1, 1),
+            ("=Лист1!C3", "Лист1", 2, 2),
+            ("=売上_2025!$D$4", "売上_2025", 3, 3),
+        ] {
+            match parse_formula(formula).unwrap() {
+                FormulaExpr::CellRef(r) => {
+                    assert_eq!(r.sheet.as_deref(), Some(sheet), "{formula}");
+                    assert_eq!((r.address.row, r.address.col), (row, col), "{formula}");
+                }
+                other => panic!("{formula}: expected CellRef, got {other:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn test_parse_unquoted_non_ascii_sheet_range_in_function() {
+        let ast = parse_formula("=SUM(數據!A1:A3)").unwrap();
+        let FormulaExpr::Function { args, .. } = ast else {
+            panic!("Expected Function, got {ast:?}");
+        };
+        assert!(
+            matches!(&args[0], FormulaExpr::RangeRef(r) if r.sheet.as_deref() == Some("數據")),
+            "got {:?}",
+            args[0]
+        );
     }
 
     #[test]
