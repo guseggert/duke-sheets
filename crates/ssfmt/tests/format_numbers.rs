@@ -37,6 +37,25 @@ fn test_format_percentage() {
 }
 
 #[test]
+fn test_format_rounds_half_stored_just_below() {
+    let opts = FormatOptions::default();
+
+    for (value, code, expected) in [
+        (0.575, "0%", "58%"),
+        (0.285, "0%", "29%"),
+        (0.145, "0%", "15%"),
+        (-0.575, "0%", "-58%"),
+        (1.005, "0.00", "1.01"),
+        (8.575, "$#,##0.00", "$8.58"),
+        (0.5749999, "0%", "57%"),
+        (1.00499999, "0.00", "1.00"),
+    ] {
+        let fmt = NumberFormat::parse(code).unwrap();
+        assert_eq!(fmt.format(value, &opts), expected, "{value} as {code}");
+    }
+}
+
+#[test]
 fn test_format_hash_placeholder() {
     let fmt = NumberFormat::parse("#.##").unwrap();
     let opts = FormatOptions::default();
