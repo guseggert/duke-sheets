@@ -380,7 +380,7 @@ pub fn format_number(
     let decimal_places = analysis.decimal_places();
     let effective_decimal_places = decimal_places.min(15);
     let multiplier = 10_f64.powi(effective_decimal_places as i32);
-    let rounded = (adjusted_value * multiplier).round() / multiplier;
+    let rounded = round_as_displayed(adjusted_value * multiplier) / multiplier;
 
     // Format the number with placeholders
     let formatted = format_with_placeholders(rounded, &analysis, opts);
@@ -611,6 +611,16 @@ fn format_integer(
     let result: String = chars.into_iter().collect();
 
     result
+}
+
+/// Round half away from zero, treating the value as the 15 significant digits Excel works with.
+/// `0.575 * 100.0` is `57.49999999999999`, which Excel rounds as `57.5`.
+fn round_as_displayed(value: f64) -> f64 {
+    const FIFTEEN_DIGITS: f64 = 1e15;
+    if value.abs() >= FIFTEEN_DIGITS {
+        return value.round();
+    }
+    format!("{value:.14e}").parse().unwrap_or(value).round()
 }
 
 /// Format the decimal part with placeholders.
