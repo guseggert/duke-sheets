@@ -192,6 +192,23 @@ pub fn fn_abs(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResult<
     }
 }
 
+/// Scale `number` by `10^num_digits`, apply `round_fn`, and scale back.
+/// For negative `num_digits`, divides by a positive power of ten and multiplies
+/// back to avoid reciprocal rounding error (e.g. `60.0 / 1e-5 == 5999999.999999999`).
+fn round_scaled(number: f64, num_digits: i32, round_fn: impl FnOnce(f64) -> f64) -> f64 {
+    if num_digits < 0 {
+        let divisor = 10_f64.powi(num_digits.saturating_neg());
+        if divisor.is_infinite() {
+            0.0
+        } else {
+            round_fn(number / divisor) * divisor
+        }
+    } else {
+        let multiplier = 10_f64.powi(num_digits);
+        round_fn(number * multiplier) / multiplier
+    }
+}
+
 /// ROUND(number, [num_digits]) - Rounds a number to a specified number of digits
 /// Uses "round half away from zero" mode (standard Excel/LibreOffice rounding)
 /// Reference: LibreOffice ScInterpreter::ScRound with rtl_math_RoundingMode_Corrected
@@ -210,18 +227,16 @@ pub fn fn_round(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResul
         _ => return Ok(FormulaValue::Error(CellError::Value)),
     };
 
-    // Handle rounding with the multiplier approach
-    // For negative digits, we round to the left of the decimal point
-    let multiplier = 10_f64.powi(num_digits);
-
     // Use "round half away from zero" - the standard Excel behavior
     // For positive numbers: round(2.5) = 3, round(2.4) = 2
     // For negative numbers: round(-2.5) = -3, round(-2.4) = -2
-    let result = if number >= 0.0 {
-        (number * multiplier + 0.5).floor() / multiplier
-    } else {
-        (number * multiplier - 0.5).ceil() / multiplier
-    };
+    let result = round_scaled(number, num_digits, |x| {
+        if x >= 0.0 {
+            (x + 0.5).floor()
+        } else {
+            (x - 0.5).ceil()
+        }
+    });
 
     Ok(FormulaValue::Number(result))
 }
@@ -299,8 +314,7 @@ pub fn fn_trunc(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaResul
         _ => return Ok(FormulaValue::Error(CellError::Value)),
     };
 
-    let multiplier = 10_f64.powi(num_digits);
-    let result = (number * multiplier).trunc() / multiplier;
+    let result = round_scaled(number, num_digits, f64::trunc);
     Ok(FormulaValue::Number(result))
 }
 
@@ -611,14 +625,14 @@ pub fn fn_roundup(args: &[FormulaValue], _ctx: &EvaluationContext) -> FormulaRes
         _ => return Ok(FormulaValue::Error(CellError::Value)),
     };
 
-    let multiplier = 10_f64.powi(num_digits);
-
     // Round away from zero
-    let result = if number >= 0.0 {
-        (number * multiplier).ceil() / multiplier
-    } else {
-        (number * multiplier).floor() / multiplier
-    };
+    let result = round_scaled(number, num_digits, |x| {
+        if x >= 0.0 {
+            x.ceil()
+        } else {
+            x.floor()
+        }
+    });
 
     Ok(FormulaValue::Number(result))
 }
@@ -643,10 +657,7 @@ pub fn fn_rounddown(
         _ => return Ok(FormulaValue::Error(CellError::Value)),
     };
 
-    let multiplier = 10_f64.powi(num_digits);
-
-    // Round toward zero (truncate)
-    let result = (number * multiplier).trunc() / multiplier;
+    let result = round_scaled(number, num_digits, f64::trunc);
 
     Ok(FormulaValue::Number(result))
 }
@@ -1338,6 +1349,60 @@ mod tests {
                 - 31400.0)
                 .abs()
                 < 1e-10
+        );
+    }
+
+    #[test]
+    fn test_rounddown_negative_digits_precision() {
+        let ctx = EvaluationContext::simple();
+        let below_boundary = f64::from_bits(4500000.0_f64.to_bits() - 1);
+        for (number, digits, expected) in [
+            (6063272.145, -5.0, 6000000.0),
+            (-6063272.145, -5.0, -6000000.0),
+            (4500000.0, -5.0, 4500000.0),
+            (-4500000.0, -5.0, -4500000.0),
+            (below_boundary, -5.0, 4400000.0),
+            (-below_boundary, -5.0, -4400000.0),
+            (99.999999, -2.0, 0.0),
+            (-99.999999, -2.0, 0.0),
+            (f64::MAX, -309.0, 0.0),
+            (1.0, i32::MIN as f64, 0.0),
+        ] {
+            let actual = fn_rounddown(
+                &[FormulaValue::Number(number), FormulaValue::Number(digits)],
+                &ctx,
+            )
+            .unwrap();
+            assert_eq!(
+                actual,
+                FormulaValue::Number(expected),
+                "ROUNDDOWN({number}, {digits})"
+            );
+        }
+        // Related rounding functions share round_scaled and must also return exact multiples.
+        assert_eq!(
+            fn_round(&[FormulaValue::Number(6040000.0), FormulaValue::Number(-5.0)], &ctx).unwrap(),
+            FormulaValue::Number(6000000.0)
+        );
+        assert_eq!(
+            fn_round(&[FormulaValue::Number(-6040000.0), FormulaValue::Number(-5.0)], &ctx).unwrap(),
+            FormulaValue::Number(-6000000.0)
+        );
+        assert_eq!(
+            fn_roundup(&[FormulaValue::Number(5950000.0), FormulaValue::Number(-5.0)], &ctx).unwrap(),
+            FormulaValue::Number(6000000.0)
+        );
+        assert_eq!(
+            fn_roundup(&[FormulaValue::Number(-5950000.0), FormulaValue::Number(-5.0)], &ctx).unwrap(),
+            FormulaValue::Number(-6000000.0)
+        );
+        assert_eq!(
+            fn_trunc(&[FormulaValue::Number(6063272.145), FormulaValue::Number(-5.0)], &ctx).unwrap(),
+            FormulaValue::Number(6000000.0)
+        );
+        assert_eq!(
+            fn_trunc(&[FormulaValue::Number(-6063272.145), FormulaValue::Number(-5.0)], &ctx).unwrap(),
+            FormulaValue::Number(-6000000.0)
         );
     }
 
