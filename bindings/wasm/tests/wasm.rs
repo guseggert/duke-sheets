@@ -382,6 +382,31 @@ fn test_formula_nested() {
     );
 }
 
+#[wasm_bindgen_test]
+fn test_formula_rounddown_negative_digits_chain() {
+    let wb = Workbook::new();
+    let sheet = wb.get_sheet(0).unwrap();
+
+    sheet
+        .set_cell("A1", JsValue::from_f64(346472694.0))
+        .unwrap();
+    sheet.set_cell("A2", JsValue::from_f64(0.0175)).unwrap();
+    sheet.set_cell("A3", JsValue::from_f64(0.75)).unwrap();
+    sheet.set_formula("B1", "=ROUNDDOWN(A1*A2,-5)").unwrap();
+    sheet.set_formula("B2", "=ROUNDDOWN(B1*A3,-5)").unwrap();
+
+    wb.calculate(None).unwrap();
+
+    assert_eq!(
+        sheet.get_calculated_value("B1").unwrap().as_number(),
+        Some(6000000.0)
+    );
+    assert_eq!(
+        sheet.get_calculated_value("B2").unwrap().as_number(),
+        Some(4500000.0)
+    );
+}
+
 // Calculation Tests
 
 #[wasm_bindgen_test]

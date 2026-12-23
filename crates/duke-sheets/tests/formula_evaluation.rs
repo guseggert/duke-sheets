@@ -539,3 +539,24 @@ fn test_loaded_parity_cells_recalculate() {
     );
     assert_eq!(tests_sheet.get_value_at(456, 2), CellValue::Error(CellError::Num));
 }
+
+#[test]
+fn test_rounddown_negative_digits_chain() {
+    let mut wb = Workbook::new();
+    let sheet = wb.worksheet_mut(0).unwrap();
+    sheet.set_cell_value("A1", 346472694.0).unwrap();
+    sheet.set_cell_value("A2", 0.0175).unwrap();
+    sheet.set_cell_value("A3", 0.75).unwrap();
+    sheet
+        .set_cell_formula("B1", "=ROUNDDOWN(A1*A2,-5)")
+        .unwrap();
+    sheet
+        .set_cell_formula("B2", "=ROUNDDOWN(B1*A3,-5)")
+        .unwrap();
+
+    wb.calculate().unwrap();
+
+    let sheet = wb.worksheet(0).unwrap();
+    assert_eq!(sheet.get_value("B1").unwrap().as_number(), Some(6000000.0));
+    assert_eq!(sheet.get_value("B2").unwrap().as_number(), Some(4500000.0));
+}
