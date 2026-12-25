@@ -2871,11 +2871,12 @@ impl XlsxReader {
                             }
                         }
                         b"col" => {
-                            // Parse column dimensions: min, max, width, customWidth, hidden
+                            // Parse column dimensions: min, max, width, hidden. The width
+                            // counts with or without customWidth, which only says that
+                            // it was set by hand.
                             let mut col_min: Option<u16> = None;
                             let mut col_max: Option<u16> = None;
                             let mut width: Option<f64> = None;
-                            let mut custom_width = false;
                             let mut hidden = false;
                             let mut outline_level: Option<u8> = None;
                             let mut collapsed = false;
@@ -2898,12 +2899,6 @@ impl XlsxReader {
                                             .unescape_value()
                                             .ok()
                                             .and_then(|s| s.parse::<f64>().ok());
-                                    }
-                                    b"customWidth" => {
-                                        custom_width =
-                                            attr.unescape_value().ok().is_some_and(|s| {
-                                                s.as_ref() == "1" || s.as_ref() == "true"
-                                            });
                                     }
                                     b"hidden" => {
                                         hidden = attr.unescape_value().ok().is_some_and(|s| {
@@ -2928,10 +2923,8 @@ impl XlsxReader {
                                 // min/max are 1-based in XLSX
                                 for col in min..=max {
                                     let col_idx = col.saturating_sub(1); // 0-based
-                                    if custom_width {
-                                        if let Some(w) = width {
-                                            worksheet.set_column_width(col_idx, w);
-                                        }
+                                    if let Some(w) = width {
+                                        worksheet.set_column_width(col_idx, w);
                                     }
                                     if hidden {
                                         worksheet.set_column_hidden(col_idx, true);
@@ -4107,6 +4100,29 @@ mod tests {
         let c3 = sheet.hyperlink("C3").expect("C3 hyperlink");
         assert_eq!(c3.target, "https://example.org/path");
         assert_eq!(c3.tooltip.as_deref(), Some("Tooltip here"));
+    }
+
+    #[test]
+    fn test_read_column_width_without_custom_width() {
+        let sheet_xml = r#"<?xml version="1.0"?>
+<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <cols>
+    <col min="1" max="1" width="40"/>
+    <col min="2" max="3" width="30" customWidth="0"/>
+    <col min="4" max="4" width="20" customWidth="1"/>
+    <col min="5" max="5" hidden="1"/>
+  </cols>
+  <sheetData/>
+</worksheet>"#;
+
+        let bytes = build_single_sheet_xlsx(sheet_xml);
+        let workbook = XlsxReader::read(Cursor::new(bytes)).unwrap();
+        let sheet = workbook.worksheet(0).unwrap();
+
+        let widths: Vec<f64> = (0..5).map(|col| sheet.column_width(col)).collect();
+        let default = sheet.default_column_width();
+        assert_eq!(widths, [40.0, 30.0, 30.0, 20.0, default]);
+        assert!(sheet.is_column_hidden(4));
     }
 
     #[test]
