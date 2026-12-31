@@ -148,7 +148,7 @@ fn full_column_ref_round_trips_clamped_to_biff8_row_limit() {
     // end.row = 1048575 for `A:A`; we clamp on emit and the reader
     // renders the area as A1:A65536. Either A:A (if the renderer
     // recognises full-column shape) or A1:A65536 is acceptable.
-    let upper = formula.to_uppercase();
+    let upper = formula.to_uppercase().replace('$', "");
     assert!(
         upper.contains("A:A") || (upper.contains("A1") && upper.contains("A65536")),
         "expected a full-column reference shape, got {formula:?}"
@@ -175,7 +175,7 @@ fn full_row_ref_round_trips_with_biff8_col_extent() {
         formula.to_uppercase().contains("SUM"),
         "expected SUM in formula, got {formula:?}"
     );
-    let upper = formula.to_uppercase();
+    let upper = formula.to_uppercase().replace('$', "");
     assert!(
         upper.contains("1:1")
             || upper.contains("$1:$1")

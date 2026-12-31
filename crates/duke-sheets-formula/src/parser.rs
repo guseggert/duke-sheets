@@ -7,7 +7,7 @@ use crate::ast::{
     StructuredRefSpecifier, StructuredReference, UnaryOperator,
 };
 use crate::error::{FormulaError, FormulaResult};
-use duke_sheets_core::{CellAddress, CellError, CellRange};
+use duke_sheets_core::{CellAddress, CellError, CellRange, MAX_COLS, MAX_ROWS};
 
 /// Parse a formula string into an AST
 ///
@@ -55,6 +55,8 @@ enum Token {
     Identifier(String), // Function name or named range
     CellRef(String),    // Cell reference like A1, $A$1
     SheetRef(String),   // Sheet reference like Sheet1!
+    /// Whole columns or rows like A:A, $1:3
+    WholeRange(CellRange),
 
     // Operators
     Plus,
@@ -135,6 +137,7 @@ impl<'a> FormulaParser<'a> {
         let prev_value_producing = matches!(
             self.current_token,
             Some(Token::CellRef(_))
+                | Some(Token::WholeRange(_))
                 | Some(Token::Number(_))
                 | Some(Token::String(_))
                 | Some(Token::Boolean(_))
@@ -291,6 +294,13 @@ impl<'a> FormulaParser<'a> {
             return self.scan_string();
         }
 
+        // Whole columns or rows, before their parts scan as names or numbers
+        if c.is_ascii_alphanumeric() || c == '$' {
+            if let Some(range) = self.scan_whole_range() {
+                return Token::WholeRange(range);
+            }
+        }
+
         // Number
         if c.is_ascii_digit()
             || (c == '.' && self.peek_char_at(1).is_some_and(|c| c.is_ascii_digit()))
@@ -411,6 +421,54 @@ impl<'a> FormulaParser<'a> {
         }
         // Unterminated bracket expression
         Token::Unknown('[')
+    }
+
+    /// Scan whole columns (`A:A`, `$B:D`) or whole rows (`1:1`, `$2:5`), or
+    /// consume nothing and return `None`. The range has the sheet's full
+    /// extent, with the unwritten row or column parts absolute: they stay put
+    /// when the formula moves.
+    fn scan_whole_range(&mut self) -> Option<CellRange> {
+        fn part(text: &str) -> Option<(CellAddress, CellAddress, bool, &str)> {
+            let (absolute, text) = match text.strip_prefix('$') {
+                Some(rest) => (true, rest),
+                None => (false, text),
+            };
+            let is_column = text.starts_with(|c: char| c.is_ascii_alphabetic());
+            let rest = if is_column {
+                text.trim_start_matches(|c: char| c.is_ascii_alphabetic())
+            } else {
+                text.trim_start_matches(|c: char| c.is_ascii_digit())
+            };
+            let name = &text[..text.len() - rest.len()];
+            if is_column {
+                let col = CellAddress::letters_to_column(name).ok()?;
+                Some((
+                    CellAddress::with_absolute(0, col, true, absolute),
+                    CellAddress::with_absolute(MAX_ROWS - 1, col, true, absolute),
+                    true,
+                    rest,
+                ))
+            } else {
+                let row = name.parse::<u32>().ok()?.checked_sub(1)?;
+                (row < MAX_ROWS).then_some((
+                    CellAddress::with_absolute(row, 0, absolute, true),
+                    CellAddress::with_absolute(row, MAX_COLS - 1, absolute, true),
+                    false,
+                    rest,
+                ))
+            }
+        }
+
+        let text = &self.input[self.pos..];
+        let (start, _, start_is_column, rest) = part(text)?;
+        let rest = rest.trim_start().strip_prefix(':')?.trim_start();
+        let (_, end, end_is_column, rest) = part(rest)?;
+        let continues = rest.starts_with(|c: char| c.is_alphanumeric() || "_.$([!".contains(c));
+        if start_is_column != end_is_column || continues {
+            return None;
+        }
+        self.pos = self.input.len() - rest.len();
+        Some(CellRange::new(start, end))
     }
 
     fn scan_number(&mut self) -> Token {
@@ -926,6 +984,11 @@ impl<'a> FormulaParser<'a> {
                 self.parse_cell_reference(None, &ref_str)
             }
 
+            Token::WholeRange(range) => {
+                self.consume();
+                Ok(FormulaExpr::RangeRef(RangeReference { sheet: None, range }))
+            }
+
             Token::Identifier(name) => {
                 self.consume();
                 // Check if it's a function call
@@ -1046,6 +1109,13 @@ impl<'a> FormulaParser<'a> {
             Token::CellRef(ref_str) => {
                 self.consume();
                 self.parse_cell_reference(Some(sheet), &ref_str)
+            }
+            Token::WholeRange(range) => {
+                self.consume();
+                Ok(FormulaExpr::RangeRef(RangeReference {
+                    sheet: Some(sheet),
+                    range,
+                }))
             }
             _ => Err(FormulaError::Parse(
                 "Expected cell reference after sheet name".into(),
@@ -1384,6 +1454,34 @@ mod tests {
             assert_eq!(range_ref.range.end.col, 1);
         } else {
             panic!("Expected RangeRef");
+        }
+    }
+
+    #[test]
+    fn test_parse_whole_columns_and_rows() {
+        let range = |text: &str| match parse_formula(text).unwrap() {
+            FormulaExpr::RangeRef(r) => (r.sheet, r.range.to_a1_string()),
+            other => panic!("Expected RangeRef for {text}, got {other:?}"),
+        };
+        assert_eq!(range("=A:A"), (None, "A$1:A$1048576".into()));
+        assert_eq!(range("=$b : D"), (None, "$B$1:D$1048576".into()));
+        assert_eq!(range("=1:1"), (None, "$A1:$XFD1".into()));
+        assert_eq!(range("=2:$5"), (None, "$A2:$XFD$5".into()));
+        assert_eq!(
+            range("=Sheet1!A:A"),
+            (Some("Sheet1".into()), "A$1:A$1048576".into())
+        );
+        assert_eq!(
+            range("='Q1 data'!$3:$3"),
+            (Some("Q1 data".into()), "$A$3:$XFD$3".into())
+        );
+
+        // Past the last column or row, or running on into a longer name
+        for text in ["=XFE:XFE", "=0:0", "=1048577:1048577", "=A:A_1", "=A:1"] {
+            assert!(
+                !matches!(parse_formula(text), Ok(FormulaExpr::RangeRef(_))),
+                "{text}"
+            );
         }
     }
 

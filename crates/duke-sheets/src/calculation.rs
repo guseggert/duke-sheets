@@ -644,12 +644,32 @@ fn normalize_formula_row_template(formula: &str, current_row: u32) -> (String, u
     (shift_a1_references_rows(formula, shift), base_row)
 }
 
+/// Whether the text can hold whole rows (`1:1`). The row template rewrites only
+/// cell references, so a formula with these cannot share one.
+fn may_reference_whole_rows(formula: &str) -> bool {
+    formula.split(':').skip(1).any(|after| {
+        after
+            .trim_start_matches(['$', ' '])
+            .starts_with(|c: char| c.is_ascii_digit())
+    })
+}
+
 fn parse_with_row_template_cache(
     text: &str,
     row: u32,
     check_volatile: bool,
     template_cache: &DashMap<(String, u32), ParsedFormulaTemplate>,
 ) -> (Option<FormulaExpr>, bool) {
+    if may_reference_whole_rows(text) {
+        return match parse_formula(text) {
+            Ok(ast) => {
+                let volatile = check_volatile && contains_volatile_function(&ast);
+                (Some(ast), volatile)
+            }
+            Err(_) => (None, false),
+        };
+    }
+
     let (template_text, base_row) = normalize_formula_row_template(text, row);
     let cache_key = (template_text, base_row);
 

@@ -3553,23 +3553,6 @@ fn compile_ptgs_with_context(
             push_area_payload(out, &rref.range)?;
         }
         FormulaExpr::BinaryOp { op, left, right } => {
-            // The `:` operator with NameRef/Number leaves on both sides
-            // is how Excel-style full-column (`A:A`) and full-row
-            // (`1:1`) refs reach us from the parser - it lacks a
-            // first-class FullColumn / FullRow AST node. Detect those
-            // shapes and emit a single tArea ptg covering the BIFF8
-            // sheet extent.
-            if matches!(op, BinaryOperator::Range) {
-                if let Some(area) = full_column_or_row_range(left, right) {
-                    let opcode = match operand_class {
-                        OperandClass::R => 0x25,
-                        OperandClass::V => 0x45,
-                    };
-                    out.push(opcode);
-                    push_area_payload(out, &area)?;
-                    return Ok(());
-                }
-            }
             // Intersection / union / range operators take reference
             // operands. All other binary operators (arithmetic, comparison,
             // concat) take values regardless of the surrounding context:
@@ -4320,50 +4303,19 @@ fn push_ref_payload(
     Ok(())
 }
 
-/// Recognise full-column (`A:A`, `B:D`) and full-row (`1:1`, `2:5`)
-/// reference shapes that the formula parser leaves as
-/// `Range(NameRef, NameRef)` or `Range(Number, Number)` respectively.
-/// Returns the equivalent `CellRange` covering the BIFF8 sheet
-/// extent, or `None` when the operands aren't a recognised shape.
-fn full_column_or_row_range(
-    left: &duke_sheets_formula::FormulaExpr,
-    right: &duke_sheets_formula::FormulaExpr,
-) -> Option<duke_sheets_core::CellRange> {
-    use duke_sheets_core::CellAddress;
-    use duke_sheets_formula::FormulaExpr;
-
-    if let (FormulaExpr::NameRef(l), FormulaExpr::NameRef(r)) = (left, right) {
-        let start_col = CellAddress::letters_to_column(l).ok()?;
-        let end_col = CellAddress::letters_to_column(r).ok()?;
-        return Some(duke_sheets_core::CellRange {
-            start: CellAddress::new(0, start_col.min(end_col)),
-            end: CellAddress::new(u16::MAX as u32, start_col.max(end_col)),
-        });
-    }
-    if let (FormulaExpr::Number(l), FormulaExpr::Number(r)) = (left, right) {
-        if l.fract() != 0.0 || r.fract() != 0.0 || *l < 1.0 || *r < 1.0 {
-            return None;
-        }
-        let l_idx = (*l as u32).saturating_sub(1);
-        let r_idx = (*r as u32).saturating_sub(1);
-        if l_idx > u16::MAX as u32 || r_idx > u16::MAX as u32 {
-            return None;
-        }
-        return Some(duke_sheets_core::CellRange {
-            start: CellAddress::new(l_idx.min(r_idx), 0),
-            end: CellAddress::new(l_idx.max(r_idx), 0xFF),
-        });
-    }
-    None
-}
-
 fn push_area_payload(
     out: &mut Vec<u8>,
     range: &duke_sheets_core::CellRange,
 ) -> Result<(), UnsupportedToken> {
     let start = &range.start;
     let end = &range.end;
-    if start.row > u16::MAX as u32 || start.col > 0xFF || end.col > 0xFF {
+    // Whole rows (1:1) end at the XLSX sheet's last column; BIFF8's is 0xFF.
+    let end_col = if start.col == 0 && end.col == duke_sheets_core::MAX_COLS - 1 {
+        0xFF
+    } else {
+        end.col
+    };
+    if start.row > u16::MAX as u32 || start.col > 0xFF || end_col > 0xFF {
         return Err(UnsupportedToken);
     }
     // Clamp end.row to BIFF8's row limit. The XLSX-style parser
@@ -4379,7 +4331,7 @@ fn push_area_payload(
             .to_le_bytes(),
     );
     out.extend_from_slice(
-        &encode_col_with_relative_flags(end.col, end.row_absolute, end.col_absolute).to_le_bytes(),
+        &encode_col_with_relative_flags(end_col, end.row_absolute, end.col_absolute).to_le_bytes(),
     );
     Ok(())
 }
