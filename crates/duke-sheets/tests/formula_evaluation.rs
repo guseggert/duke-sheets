@@ -539,3 +539,125 @@ fn test_loaded_parity_cells_recalculate() {
     );
     assert_eq!(tests_sheet.get_value_at(456, 2), CellValue::Error(CellError::Num));
 }
+
+/// Sheet1 has 1..5 in A1:A5 and 10..50 in B1:B5; Rates has 1..50 in A1:A50.
+fn whole_range_workbook() -> Workbook {
+    let mut wb = Workbook::new();
+    wb.add_worksheet_with_name("Rates").unwrap();
+    for (sheet, rows) in [(0, 5u32), (1, 50)] {
+        let ws = wb.worksheet_mut(sheet).unwrap();
+        for row in 0..rows {
+            let n = f64::from(row + 1);
+            ws.set_cell_value_at(row, 0, n).unwrap();
+            if sheet == 0 {
+                ws.set_cell_value_at(row, 1, n * 10.0).unwrap();
+            }
+        }
+    }
+    wb
+}
+
+#[test]
+fn test_whole_columns_and_rows() {
+    let cases = [
+        ("=SUM(A:A)", 15.0),
+        ("=SUM($A:B)", 165.0),
+        ("=SUM(1:1)", 11.0),
+        ("=SUM($2:3)", 55.0),
+        ("=SUM(Rates!A:A)", 1275.0),
+        ("=SUMIF(A:A,\">2\",B:B)", 120.0),
+        ("=SUMIF(Rates!A:A,3,B:B)", 30.0),
+        ("=SUMIFS(B:B,A:A,\">2\",A:A,\"<5\")", 70.0),
+        ("=AVERAGE(B:B)", 30.0),
+        ("=COUNTA(A:A)", 5.0),
+        ("=SUMPRODUCT(A:A,B:B)", 550.0),
+        ("=SUMPRODUCT(A:A,(B:B>20)*1)", 12.0),
+        ("=SUMIF(A:A,\">2\",OFFSET(A:A,0,1))", 120.0),
+        ("=VLOOKUP(3,A:B,2,FALSE)", 30.0),
+        ("=INDEX(B:B,MATCH(4,A:A,0))", 40.0),
+        // Blank cells below the data count here
+        ("=ROWS(A:A)", 1_048_576.0),
+        ("=COUNTBLANK(A:A)", 1_048_571.0),
+        ("=COUNTIF(A:A,3)", 1.0),
+        ("=COUNTIF(A:A,\"<>x\")", 1_048_576.0),
+        ("=COUNTIFS(A:A,\"<>x\",B:B,\">20\")", 3.0),
+    ];
+    let mut wb = whole_range_workbook();
+    let ws = wb.worksheet_mut(0).unwrap();
+    for (row, (formula, _)) in (20..).zip(&cases) {
+        ws.set_cell_formula_at(row, 5, formula).unwrap();
+    }
+    wb.calculate().unwrap();
+    let ws = wb.worksheet(0).unwrap();
+    for (row, (formula, expected)) in (20..).zip(&cases) {
+        assert_eq!(
+            ws.get_calculated_value_at(row, 5),
+            Some(&CellValue::Number(*expected)),
+            "{formula}"
+        );
+    }
+}
+
+#[test]
+fn test_whole_ranges_follow_formula_cells_and_edits() {
+    let mut wb = whole_range_workbook();
+    let ws = wb.worksheet_mut(0).unwrap();
+    // The totals come before the formula they depend on, past the data's end.
+    ws.set_cell_formula("F1", "=SUM(A:A)").unwrap();
+    ws.set_cell_formula("G1", "=SUM(100:100)").unwrap();
+    ws.set_cell_formula("A100", "=B1*2").unwrap();
+    wb.calculate().unwrap();
+    let value = |wb: &Workbook, col| {
+        let ws = wb.worksheet(0).unwrap();
+        ws.get_calculated_value_at(0, col).cloned()
+    };
+    assert_eq!(value(&wb, 5), Some(CellValue::Number(35.0)));
+    assert_eq!(value(&wb, 6), Some(CellValue::Number(20.0)));
+
+    let ws = wb.worksheet_mut(0).unwrap();
+    ws.set_cell_value("B1", 50.0).unwrap();
+    wb.calculate().unwrap();
+    assert_eq!(value(&wb, 5), Some(CellValue::Number(115.0)));
+    assert_eq!(value(&wb, 6), Some(CellValue::Number(100.0)));
+}
+
+/// Formulas that differ only in their row share a parsed template; a whole row
+/// is the same row from each of them.
+#[test]
+fn test_whole_row_is_the_same_from_every_row() {
+    let mut wb = whole_range_workbook();
+    let ws = wb.worksheet_mut(0).unwrap();
+    for row in 20..23 {
+        ws.set_cell_formula_at(row, 5, "=SUM(2:2)").unwrap();
+        ws.set_cell_formula_at(row, 6, "=SUM(A:A)").unwrap();
+    }
+    wb.calculate().unwrap();
+    let ws = wb.worksheet(0).unwrap();
+    for row in 20..23 {
+        assert_eq!(
+            ws.get_calculated_value_at(row, 5),
+            Some(&CellValue::Number(22.0))
+        );
+        assert_eq!(
+            ws.get_calculated_value_at(row, 6),
+            Some(&CellValue::Number(15.0))
+        );
+    }
+}
+
+/// Read as values, these would build every cell of the sheet.
+#[test]
+fn test_column_and_row_together_do_not_build_the_sheet() {
+    let mut wb = whole_range_workbook();
+    let ws = wb.worksheet_mut(0).unwrap();
+    ws.set_cell_formula("F21", "=SUM(A:A 2:2)").unwrap();
+    ws.set_cell_formula("F22", "=SUM(A:A*1:1)").unwrap();
+    wb.calculate().unwrap();
+    let ws = wb.worksheet(0).unwrap();
+    for row in [20, 21] {
+        assert_eq!(
+            ws.get_calculated_value_at(row, 5),
+            Some(&CellValue::Error(CellError::Value))
+        );
+    }
+}

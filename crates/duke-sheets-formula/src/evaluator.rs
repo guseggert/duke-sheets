@@ -6,6 +6,7 @@ use crate::ast::{
     BinaryOperator, FormulaExpr, StructuredRefSpecifier, StructuredReference, UnaryOperator,
 };
 use crate::error::{FormulaError, FormulaResult};
+use crate::functions::criteria::CriteriaMatcher;
 use crate::functions::logical::{eval_ifs_condition, switch_values_match};
 use crate::functions::lookup::{
     compare_lookup_values, index_resolve_coords, to_i64_trunc, values_equal, wildcard_match,
@@ -823,6 +824,10 @@ pub fn evaluate(expr: &FormulaExpr, ctx: &EvaluationContext) -> FormulaResult<Fo
     }
 }
 
+/// The largest array an operator builds: 16 whole columns. `A:A*1:1` asks for
+/// every cell of the sheet.
+const MAX_ARRAY_CELLS: usize = 16 * MAX_ROWS as usize;
+
 fn apply_binary_op_array(
     op: BinaryOperator,
     left: &FormulaValue,
@@ -840,6 +845,9 @@ fn apply_binary_op_array(
         .max()
         .unwrap_or(0)
         .max(right_arr.iter().map(|r| r.len()).max().unwrap_or(0));
+    if rows.saturating_mul(cols) > MAX_ARRAY_CELLS {
+        return Err(FormulaError::Evaluation("Array result is too large".into()));
+    }
 
     let mut result = Vec::with_capacity(rows);
     for r in 0..rows {
@@ -977,6 +985,15 @@ fn evaluate_binary_op(
     right: &FormulaExpr,
     ctx: &EvaluationContext,
 ) -> FormulaResult<FormulaValue> {
+    // These take references, not values. Reading `A:A 2:2` as values would pair
+    // every cell of the column with every cell of the row.
+    if matches!(
+        op,
+        BinaryOperator::Range | BinaryOperator::Union | BinaryOperator::Intersect
+    ) {
+        return apply_scalar_binary_op(op, &FormulaValue::Empty, &FormulaValue::Empty);
+    }
+
     let left_val = evaluate(left, ctx)?;
     let right_val = evaluate(right, ctx)?;
 
@@ -2150,6 +2167,69 @@ fn external_arg_to_string(value: &FormulaValue) -> String {
     }
 }
 
+/// The last row a function has to read of its whole-column arguments (`A:A`),
+/// or `None` to read them, and any other ranges, in full.
+///
+/// Every row below the last one in use is blank. Stopping there gives the same
+/// result for the functions listed, and saves holding a million rows per column.
+/// All arguments stop at the same row, so paired ranges keep the same shape;
+/// one paired with a computed array is read in full. `values` holds the
+/// arguments that are not ranges.
+fn whole_columns_last_row(
+    lookup_name: &str,
+    args: &[FormulaExpr],
+    values: &[Option<FormulaValue>],
+    ctx: &EvaluationContext,
+) -> Option<u32> {
+    let counts_matches = matches!(lookup_name, "COUNTIF" | "COUNTIFS");
+    let skips_blanks = matches!(
+        lookup_name,
+        "SUM"
+            | "SUMIF"
+            | "SUMIFS"
+            | "SUMPRODUCT"
+            | "AVERAGE"
+            | "AVERAGEIF"
+            | "AVERAGEIFS"
+            | "COUNT"
+            | "COUNTA"
+            | "MIN"
+            | "MAX"
+    );
+    let has_array = values
+        .iter()
+        .any(|value| matches!(value, Some(FormulaValue::Array { .. })));
+    if !(counts_matches || skips_blanks) || has_array {
+        return None;
+    }
+    let workbook = ctx.workbook?;
+
+    let mut last_row = None;
+    for arg in args {
+        let FormulaExpr::RangeRef(rr) = arg else {
+            continue;
+        };
+        if rr.range.start.row != 0 || rr.range.end.row != MAX_ROWS - 1 {
+            return None;
+        }
+        let used = ctx
+            .resolve_sheet_index(rr.sheet.as_deref(), workbook)
+            .ok()
+            .and_then(|sheet| workbook.worksheet(sheet)?.used_range())
+            .map_or(0, |range| range.end.row);
+        last_row = last_row.max(Some(used));
+    }
+
+    // Blank rows count when every criterion matches a blank cell.
+    let blanks_count = counts_matches
+        && values.iter().skip(1).step_by(2).all(|criterion| {
+            criterion
+                .as_ref()
+                .is_none_or(|c| CriteriaMatcher::new(c).matches(&FormulaValue::Empty))
+        });
+    last_row.filter(|_| !blanks_count)
+}
+
 fn evaluate_function(
     name: &str,
     args: &[FormulaExpr],
@@ -2304,9 +2384,27 @@ fn evaluate_function(
     }
 
     // Evaluate arguments
-    let mut evaluated_args = Vec::with_capacity(args.len());
+    let mut values = Vec::with_capacity(args.len());
     for arg in args {
-        evaluated_args.push(evaluate(arg, ctx)?);
+        values.push(match arg {
+            FormulaExpr::RangeRef(_) => None,
+            _ => Some(evaluate(arg, ctx)?),
+        });
+    }
+    let last_row = whole_columns_last_row(lookup_name, args, &values, ctx);
+    let mut evaluated_args = Vec::with_capacity(args.len());
+    for (arg, value) in args.iter().zip(values) {
+        evaluated_args.push(match (arg, value, last_row) {
+            (_, Some(value), _) => value,
+            (FormulaExpr::RangeRef(rr), None, Some(last_row)) => ctx.get_range_values(
+                rr.sheet.as_deref(),
+                rr.range.start.row,
+                rr.range.start.col,
+                last_row,
+                rr.range.end.col,
+            ),
+            _ => evaluate(arg, ctx)?,
+        });
     }
 
     // Call the function

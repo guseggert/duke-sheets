@@ -1004,6 +1004,19 @@ mod tests {
     }
 
     #[test]
+    fn formula_text_roundtrip_whole_column_and_row() {
+        let mut wb = Workbook::new();
+        let ws = wb.worksheet_mut(0).unwrap();
+        ws.set_cell_formula_at(0, 1, "=SUM(A:A)").unwrap();
+        ws.set_cell_formula_at(0, 2, "=SUM(5:5)").unwrap();
+
+        let wb2 = round_trip(&wb);
+        let ws2 = wb2.worksheet(0).unwrap();
+        assert_eq!(ws2.get_formula_at(0, 1), Some("=SUM(A$1:A$1048576)"));
+        assert_eq!(ws2.get_formula_at(0, 2), Some("=SUM($A5:$XFD5)"));
+    }
+
+    #[test]
     fn formula_text_roundtrip_cross_sheet() {
         let mut wb = Workbook::new();
         wb.worksheet_mut(0).unwrap().set_name("Sheet1");
